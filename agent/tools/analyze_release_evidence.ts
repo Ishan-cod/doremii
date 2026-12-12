@@ -7,103 +7,22 @@ import type {
 } from "../../agent/subagents/data_collectors/lib/normalization/types.ts";
 
 import type {
-  EvidenceGroup,
+    EvidenceGroup,
 } from "../lib/correlation/types";
 
 import type {
-  AnalysisUnit,
+    AnalysisUnit,
 } from "../lib/analysis/types";
 
 import {
-  buildAnalysisUnits,
+    buildAnalysisUnits,
 } from "../lib/analysis/build_analysis_units";
+import { AnalysisOutputSchema } from "#lib/analysis/output_schema.js";
 
-const AnalysisOutputSchema = z.object({
-  assessments: z.array(
-    z.object({
-      unitId: z.string(),
 
-      changeTitle: z.string(),
-      summary: z.string(),
-
-      customerImpact: z.enum([
-        "customer_facing",
-        "internal_only",
-        "uncertain",
-      ]),
-
-      implementationStatus: z.enum([
-        "merged",
-        "completed",
-        "in_progress",
-        "reverted",
-        "unknown",
-      ]),
-
-      releaseStatus: z.enum([
-        "confirmed_released",
-        "reported_released",
-        "limited_rollout",
-        "not_released",
-        "rolled_back",
-        "unknown",
-      ]),
-
-      availability: z.enum([
-        "all_users",
-        "plan_limited",
-        "beta_limited",
-        "internal_only",
-        "unknown",
-      ]),
-
-      customerAction: z.enum([
-        "required",
-        "not_required",
-        "unknown",
-      ]),
-
-      recommendation: z.enum([
-        "customer_notes",
-        "internal_briefing",
-        "exclude",
-        "hold_for_review",
-      ]),
-
-      confidence: z.enum([
-        "high",
-        "medium",
-        "low",
-      ]),
-
-      rationale: z.string().max(800),
-
-      evidence: z.array(
-        z.object({
-          recordId: z.string(),
-
-          quote: z.string().min(1).max(500),
-
-          supports: z.enum([
-            "implementation",
-            "release_status",
-            "availability",
-            "rollback",
-            "customer_impact",
-            "customer_action",
-          ]),
-        })
-      ).max(12),
-
-      contradictions: z.array(z.string()).max(10),
-
-      missingInformation: z.array(z.string()).max(10),
-    })
-  ).max(30),
-});
 
 export default defineWorkflowTool({
-  description: `
+    description: `
     Analyze normalized release evidence.
 
     Receives GitHub, Slack and Jira evidence records,
@@ -118,310 +37,309 @@ export default defineWorkflowTool({
     Does not collect data or generate release notes.
   `,
 
-  inputSchema: z.object({
-    records: z.array(z.unknown()).max(1000),
+    inputSchema: z.object({
+        records: z.array(z.unknown()).max(1000),
 
-    deterministicGroups: z.array(z.unknown())
-      .default([]),
+        deterministicGroups: z.array(z.unknown())
+            .default([]),
 
-    semanticDecisions: z.array(z.unknown())
-      .default([]),
+        semanticDecisions: z.array(z.unknown())
+            .default([]),
 
-    maxUnits: z.number()
-      .int()
-      .min(1)
-      .max(30)
-      .default(15),
-  }),
+        maxUnits: z.number()
+            .int()
+            .min(1)
+            .max(30)
+            .default(15),
+    }),
 
-  async execute({
-    records,
-    deterministicGroups,
-    semanticDecisions,
-    maxUnits,
-  }, ctx) {
-    "use workflow";
+    async execute({
+        records,
+        deterministicGroups,
+        semanticDecisions,
+        maxUnits,
+    }, ctx) {
+        "use workflow";
 
-    const unitsResult = buildAnalysisUnits({
-      records: records as EvidenceRecord[],
+        const unitsResult = buildAnalysisUnits({
+            records: records as EvidenceRecord[],
 
-      deterministicGroups:
-        deterministicGroups as EvidenceGroup[],
+            deterministicGroups:
+                deterministicGroups as EvidenceGroup[],
 
-      semanticDecisions: semanticDecisions as any[],
+            semanticDecisions: semanticDecisions as any[],
 
-      maxUnits,
-    });
+            maxUnits,
+        });
 
-    const units = unitsResult.units;
+        const units = unitsResult.units;
 
-    if (units.length === 0) {
-      return {
-        assessments: [],
+        if (units.length === 0) {
+            return {
+                assessments: [],
 
-        statistics: {
-          totalUnits: 0,
-          analyzed: 0,
-          omitted: 0,
-          customerNotes: 0,
-          internalBriefings: 0,
-          reviewRequired: 0,
-        },
+                statistics: {
+                    totalUnits: 0,
+                    analyzed: 0,
+                    omitted: 0,
+                    customerNotes: 0,
+                    internalBriefings: 0,
+                    reviewRequired: 0,
+                },
 
-        warnings: ["No analysis units were available."],
-      };
-    }
-
-    // The subagent has no access to collection APIs.
-    // It receives only compact evidence prepared by the builder.
-    const analysisMessage = [
-      "Analyze the following product-change evidence units.",
-      "",
-      "Return one assessment for every supplied unit.",
-      "Use only the supplied evidence.",
-      "Do not generate release notes.",
-      "",
-      JSON.stringify({ units }),
-    ].join("\n");
-
-    const response = await ctx.agent("analysis_agent").send(
-      analysisMessage,
-      {
-        outputSchema: AnalysisOutputSchema,
-        signal: ctx.abortSignal,
-      }
-    );
-
-    const childResult = await response.result();
-
-    if (childResult.status === "failed") {
-      throw new Error(
-        `Analysis Agent failed: ${
-          childResult.error?.message ?? "Unknown error"
-        }`
-      );
-    }
-
-    if (!childResult.data) {
-      throw new Error(
-        "Analysis Agent returned no structured data."
-      );
-    }
-
-    const parsed = AnalysisOutputSchema.parse(
-      childResult.data
-    );
-
-    const unitMap = new Map<string, AnalysisUnit>(
-      units.map((unit) => [unit.id, unit])
-    );
-
-    const warnings: string[] = [];
-
-    // Index the actual evidence supplied to the model.
-    const evidenceText = new Map<string, string>();
-
-    function collectStrings(
-      value: unknown,
-      output: string[]
-    ): void {
-      if (typeof value === "string") {
-        output.push(value);
-        return;
-      }
-
-      if (Array.isArray(value)) {
-        for (const item of value) {
-          collectStrings(item, output);
+                warnings: ["No analysis units were available."],
+            };
         }
-        return;
-      }
 
-      if (typeof value === "object" && value !== null) {
-        for (const child of Object.values(
-          value as Record<string, unknown>
-        )) {
-          collectStrings(child, output);
+        // The subagent has no access to collection APIs.
+        // It receives only compact evidence prepared by the builder.
+        const analysisMessage = [
+            "Analyze the following product-change evidence units.",
+            "",
+            "Return one assessment for every supplied unit.",
+            "Use only the supplied evidence.",
+            "Do not generate release notes.",
+            "",
+            JSON.stringify({ units }),
+        ].join("\n");
+
+        const response = await ctx.agent("analysis_agent").send(
+            analysisMessage,
+            {
+                outputSchema: AnalysisOutputSchema,
+                signal: ctx.abortSignal,
+            }
+        );
+
+        const childResult = await response.result();
+
+        if (childResult.status === "failed") {
+            throw new Error(
+                `Analysis Agent failed: ${childResult.error?.message ?? "Unknown error"
+                }`
+            );
         }
-      }
-    }
 
-    for (const unit of units) {
-      for (const record of unit.evidence) {
-        const strings: string[] = [];
-
-        collectStrings(record, strings);
-
-        evidenceText.set(
-          record.id,
-          strings.join("\n")
-        );
-      }
-    }
-
-    const assessments = [];
-
-    for (const assessment of parsed.assessments) {
-      const unit = unitMap.get(assessment.unitId);
-
-      if (!unit) {
-        warnings.push(
-          `Unknown analysis unit: ${assessment.unitId}`
-        );
-        continue;
-      }
-
-      const validEvidence = assessment.evidence.filter(
-        (item) => {
-          const text = evidenceText.get(item.recordId);
-
-          return Boolean(
-            text &&
-            text.includes(item.quote)
-          );
+        if (!childResult.data) {
+            throw new Error(
+                "Analysis Agent returned no structured data."
+            );
         }
-      );
 
-      let result = {
-        ...assessment,
-        evidence: validEvidence,
-      };
-
-      if (
-        validEvidence.length === 0 &&
-        assessment.recommendation !== "exclude"
-      ) {
-        result.recommendation = "hold_for_review";
-        result.confidence = "low";
-
-        result.rationale +=
-          " No supporting quotation could be verified.";
-      }
-
-      const hasSupport = (type: string) =>
-        validEvidence.some(
-          (item) => item.supports === type
+        const parsed = AnalysisOutputSchema.parse(
+            childResult.data
         );
 
-      // A released claim needs explicit release evidence.
-      if (
-        result.releaseStatus === "confirmed_released" &&
-        !hasSupport("release_status")
-      ) {
-        result.releaseStatus = "unknown";
-        result.recommendation = "hold_for_review";
-
-        warnings.push(
-          `${unit.id}: confirmed release lacked verifiable release evidence.`
+        const unitMap = new Map<string, AnalysisUnit>(
+            units.map((unit) => [unit.id, unit])
         );
-      }
 
-      if (
-        result.releaseStatus === "rolled_back" &&
-        !hasSupport("rollback")
-      ) {
-        result.releaseStatus = "unknown";
-        result.recommendation = "hold_for_review";
-      }
+        const warnings: string[] = [];
 
-      if (
-        result.availability !== "unknown" &&
-        !hasSupport("availability")
-      ) {
-        result.availability = "unknown";
-        result.recommendation = "hold_for_review";
-      }
+        // Index the actual evidence supplied to the model.
+        const evidenceText = new Map<string, string>();
 
-      if (
-        result.customerAction === "required" &&
-        !hasSupport("customer_action")
-      ) {
-        result.customerAction = "unknown";
-      }
+        function collectStrings(
+            value: unknown,
+            output: string[]
+        ): void {
+            if (typeof value === "string") {
+                output.push(value);
+                return;
+            }
 
-      // Don't recommend public notes without sufficient
-      // customer-facing and release evidence.
-      if (
-        result.recommendation === "customer_notes" &&
-        (
-          result.customerImpact !== "customer_facing" ||
-          ![
-            "confirmed_released",
-            "limited_rollout",
-          ].includes(result.releaseStatus) ||
-          result.availability === "unknown"
-        )
-      ) {
-        result.recommendation = "hold_for_review";
-      }
+            if (Array.isArray(value)) {
+                for (const item of value) {
+                    collectStrings(item, output);
+                }
+                return;
+            }
 
-      if (unit.omittedRecordCount > 0) {
-        result.recommendation = "hold_for_review";
+            if (typeof value === "object" && value !== null) {
+                for (const child of Object.values(
+                    value as Record<string, unknown>
+                )) {
+                    collectStrings(child, output);
+                }
+            }
+        }
 
-        warnings.push(
-          `${unit.id}: ${unit.omittedRecordCount} related records were omitted from the analysis input.`
+        for (const unit of units) {
+            for (const record of unit.evidence) {
+                const strings: string[] = [];
+
+                collectStrings(record, strings);
+
+                evidenceText.set(
+                    record.id,
+                    strings.join("\n")
+                );
+            }
+        }
+
+        const assessments = [];
+
+        for (const assessment of parsed.assessments) {
+            const unit = unitMap.get(assessment.unitId);
+
+            if (!unit) {
+                warnings.push(
+                    `Unknown analysis unit: ${assessment.unitId}`
+                );
+                continue;
+            }
+
+            const validEvidence = assessment.evidence.filter(
+                (item) => {
+                    const text = evidenceText.get(item.recordId);
+
+                    return Boolean(
+                        text &&
+                        text.includes(item.quote)
+                    );
+                }
+            );
+
+            let result = {
+                ...assessment,
+                evidence: validEvidence,
+            };
+
+            if (
+                validEvidence.length === 0 &&
+                assessment.recommendation !== "exclude"
+            ) {
+                result.recommendation = "hold_for_review";
+                result.confidence = "low";
+
+                result.rationale +=
+                    " No supporting quotation could be verified.";
+            }
+
+            const hasSupport = (type: string) =>
+                validEvidence.some(
+                    (item) => item.supports === type
+                );
+
+            // A released claim needs explicit release evidence.
+            if (
+                result.releaseStatus === "confirmed_released" &&
+                !hasSupport("release_status")
+            ) {
+                result.releaseStatus = "unknown";
+                result.recommendation = "hold_for_review";
+
+                warnings.push(
+                    `${unit.id}: confirmed release lacked verifiable release evidence.`
+                );
+            }
+
+            if (
+                result.releaseStatus === "rolled_back" &&
+                !hasSupport("rollback")
+            ) {
+                result.releaseStatus = "unknown";
+                result.recommendation = "hold_for_review";
+            }
+
+            if (
+                result.availability !== "unknown" &&
+                !hasSupport("availability")
+            ) {
+                result.availability = "unknown";
+                result.recommendation = "hold_for_review";
+            }
+
+            if (
+                result.customerAction === "required" &&
+                !hasSupport("customer_action")
+            ) {
+                result.customerAction = "unknown";
+            }
+
+            // Don't recommend public notes without sufficient
+            // customer-facing and release evidence.
+            if (
+                result.recommendation === "customer_notes" &&
+                (
+                    result.customerImpact !== "customer_facing" ||
+                    ![
+                        "confirmed_released",
+                        "limited_rollout",
+                    ].includes(result.releaseStatus) ||
+                    result.availability === "unknown"
+                )
+            ) {
+                result.recommendation = "hold_for_review";
+            }
+
+            if (unit.omittedRecordCount > 0) {
+                result.recommendation = "hold_for_review";
+
+                warnings.push(
+                    `${unit.id}: ${unit.omittedRecordCount} related records were omitted from the analysis input.`
+                );
+            }
+
+            assessments.push({
+                ...result,
+                recordIds: unit.recordIds,
+            });
+        }
+
+        const returnedUnitIds = new Set(
+            assessments.map((item) => item.unitId)
         );
-      }
 
-      assessments.push({
-        ...result,
-        recordIds: unit.recordIds,
-      });
-    }
+        const unassessedUnitIds = units
+            .filter((unit) => !returnedUnitIds.has(unit.id))
+            .map((unit) => unit.id);
 
-    const returnedUnitIds = new Set(
-      assessments.map((item) => item.unitId)
-    );
+        if (unassessedUnitIds.length > 0) {
+            warnings.push(
+                `${unassessedUnitIds.length} analysis units received no assessment.`
+            );
+        }
 
-    const unassessedUnitIds = units
-      .filter((unit) => !returnedUnitIds.has(unit.id))
-      .map((unit) => unit.id);
+        if (unitsResult.omittedUnits > 0) {
+            warnings.push(
+                `${unitsResult.omittedUnits} analysis units were not included because of the maxUnits limit.`
+            );
+        }
 
-    if (unassessedUnitIds.length > 0) {
-      warnings.push(
-        `${unassessedUnitIds.length} analysis units received no assessment.`
-      );
-    }
+        return {
+            assessments,
 
-    if (unitsResult.omittedUnits > 0) {
-      warnings.push(
-        `${unitsResult.omittedUnits} analysis units were not included because of the maxUnits limit.`
-      );
-    }
+            unassessedUnitIds,
 
-    return {
-      assessments,
+            omittedUnitIds: unitsResult.omittedUnitIds,
 
-      unassessedUnitIds,
+            statistics: {
+                totalUnits: unitsResult.totalUnits,
 
-      omittedUnitIds: unitsResult.omittedUnitIds,
+                analyzed: assessments.length,
 
-      statistics: {
-        totalUnits: unitsResult.totalUnits,
+                omitted: unitsResult.omittedUnits,
 
-        analyzed: assessments.length,
+                customerNotes: assessments.filter(
+                    (item) => item.recommendation === "customer_notes"
+                ).length,
 
-        omitted: unitsResult.omittedUnits,
+                internalBriefings: assessments.filter(
+                    (item) => item.recommendation === "internal_briefing"
+                ).length,
 
-        customerNotes: assessments.filter(
-          (item) => item.recommendation === "customer_notes"
-        ).length,
+                reviewRequired: assessments.filter(
+                    (item) => item.recommendation === "hold_for_review"
+                ).length,
+            },
 
-        internalBriefings: assessments.filter(
-          (item) => item.recommendation === "internal_briefing"
-        ).length,
+            warnings: [...new Set(warnings)],
 
-        reviewRequired: assessments.filter(
-          (item) => item.recommendation === "hold_for_review"
-        ).length,
-      },
-
-      warnings: [...new Set(warnings)],
-
-      analysisComplete:
-        unitsResult.omittedUnits === 0 &&
-        unassessedUnitIds.length === 0 &&
-        warnings.length === 0,
-    };
-  },
+            analysisComplete:
+                unitsResult.omittedUnits === 0 &&
+                unassessedUnitIds.length === 0 &&
+                warnings.length === 0,
+        };
+    },
 });

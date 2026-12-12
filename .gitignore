@@ -58,3 +58,5 @@ pnpm-debug.log*
 .DS_Store
 ._*
 Thumbs.db
+.vercel
+.env*
